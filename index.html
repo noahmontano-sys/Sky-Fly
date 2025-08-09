@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Sky Snatcher</title>
+<style>
+  *{box-sizing:border-box;-webkit-tap-highlight-color:rgba(0,0,0,0)}
+  html,body{margin:0;padding:0;height:100%;background:#0a0f1a;overscroll-behavior:none}
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#fff;touch-action:none}
+  #hud{position:fixed;top:env(safe-area-inset-top);left:0;right:0;display:flex;justify-content:space-between;align-items:center;padding:10px 14px;pointer-events:none}
+  #score{font-weight:800;font-size:22px}
+  #best{opacity:.85;font-size:14px}
+  #msg{position:fixed;left:0;right:0;top:50%;transform:translateY(-50%);text-align:center;pointer-events:none}
+  #msg h1{margin:0 0 6px;font-size:30px}
+  #msg p{margin:0;font-size:15px;opacity:.9}
+  #hint{position:fixed;bottom:calc(env(safe-area-inset-bottom) + 18px);left:0;right:0;text-align:center;font-size:13px;opacity:.75}
+  canvas{display:block;width:100vw;height:100dvh}
+</style>
+</head>
+<body>
+  <div id="hud">
+    <div id="score">0</div>
+    <div id="best">BEST: 0</div>
+  </div>
+  <canvas id="c"></canvas>
+  <div id="msg" style="display:none">
+    <h1 id="title">Sky Snatcher</h1>
+    <p id="subtitle">Tap to start • Collect gems • Avoid drones</p>
+  </div>
+  <div id="hint">Tap & hold left or right — double-tap for <b>Shield</b> if you have one</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const scoreEl = document.getElementById('score');
+  const bestEl  = document.getElementById('best');
+  const msgBox  = document.getElementById('msg');
+  const titleEl = document.getElementById('title');
+  const subtitleEl = document.getElementById('subtitle');
+  const DPR = Math.max(1, window.devicePixelRatio||1);
+  let W=0,H=0;
+  function resize(){
+    W = Math.floor(innerWidth);
+    H = Math.floor(innerHeight);
+    canvas.width = Math.floor(W*DPR);
+    canvas.height = Math.floor(H*DPR);
+    canvas.style.width = W+'px';
+    canvas.style.height = H+'px';
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+  }
+  addEventListener('resize', resize, {passive:true}); resize();
+
+  const state = {
+    running:false,
+    time:0,
+    scroll:0,
+    speed:120,
+    player:{x:W/2,y:H*0.7,vx:0,vy:-20,w:22,h:26,tilt:0,shield:false,shieldTime:0},
+    pressL:false, pressR:false,
+    score:0, best:Number(localStorage.getItem('ss_best')||0),
+    gems:[], drones:[], puffs:[], powerups:[],
+    spawnGem:0, spawnDrone:1, spawnPU:4,
+    lastTap:0,
+    weather:{mode:'clear', t:0, flash:0, drops:[]},
+    gameOver:false
+  };
+  bestEl.textContent = 'BEST: ' + state.best;
+
+  // Input
+  function onTouchStart(e){
+    e.preventDefault();
+    const now = performance.now();
+    if (now - state.lastTap < 260) tryUseShield();
+    state.lastTap = now;
+    for(const t of e.changedTouches){
+      (t.clientX < W/2) ? state.pressL = true : state.pressR = true;
+    }
+  }
+  function onTouchEnd(e){
+    e.preventDefault();
+    for(const t of e.changedTouches){
+      (t.clientX < W/2) ? state.pressL = false : state.pressR = false;
+    }
+  }
+  function onMouseDown(e){
+    if (performance.now() - state.lastTap < 260) tryUseShield();
+    state.lastTap = performance.now();
+    (e.clientX < W/2) ? state.pressL = true : state.pressR = true;
+  }
+  function onMouseUp(){ state.pressL = state.pressR = false; }
+
+  canvas.addEventListener('touchstart', onTouchStart, {passive:false});
+  canvas.addEventListener('touchend', onTouchEnd, {passive:false});
+  canvas.addEventListener('mousedown', onMouseDown);
+  addEventListener('mouseup', onMouseUp);
+
+  // Start the game on first input (fix for iOS “click” not firing)
+  function startIfIdle(){ if(!state.running) start(); }
+  canvas.addEventListener('touchstart', startIfIdle, {passive:false});
+  canvas.addEventListener('mousedown', startIfIdle);
+  // (Keeping click too, for desktop)
+  canvas.addEventListener('click', startIfIdle);
+
+  function start(){
+    state.running = true;
+    state.time = 0; state.scroll = 0; state.speed = 130;
+    state.player.x = W/2; state.player.y = H*0.7;
+    state.player.vx = 0; state.player.vy = -20; state.player.tilt = 0;
+    state.player.shield = false; state.player.shieldTime = 0;
+    state.gems.length = state.drones.length = state.puffs.length = state.powerups.length = 0;
+    state.spawnGem = 0; state.spawnDrone = 1; state.spawnPU = 4;
+    state.score = 0; scoreEl.textContent = '0';
+    state.gameOver = false;
+    msgBox.style.display = 'none';
+  }
+
+  function gameOver(){
+    state.running = false;
+    state.gameOver = true;
+    if (navigator.vibrate) navigator.vibrate(60);
+    titleEl.textContent = 'You were caught!';
+    subtitleEl.textContent = 'Tap to try again';
+    msgBox.style.display = 'block';
+  }
+
+  const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+  const rand=(a,b)=>Math.random()*(b-a)+a;
+  function rects(a,b){ return a.x < b.x+b.w && a.x+a.w > b.x && a.y < b.y+b.h && a.y+a.h > b.y; }
+  function addPuff(x,y,color){ state.puffs.push({x,y,r:5,a:0.8, color}); }
+  function tryUseShield(){
+    if (state.player.shield && state.player.shieldTime>0){
+      state.player.shieldTime = Math.min(state.player.shieldTime+0.6, 3.2);
+    }
+  }
+
+  function updateWeather(dt){
+    const w = state.weather; w.t += dt;
+    if (w.t > 24){
+      w.t = 0;
+      w.mode = (w.mode==='clear') ? (Math.random()<0.5?'cloudy':'storm') :
+               (w.mode==='cloudy') ? (Math.random()<0.6?'clear':'storm') : 'clear';
+      w.drops = [];
+    }
+    if (w.mode==='storm'){
+      if (Math.random() < 0.02) w.flash = 1;
+      if (w.flash>0) w.flash = Math.max(0, w.flash - dt*2.5);
+      if (w.drops.length < 120){
+        w.drops.push({x:rand(0,W), y:rand(-H,0), vy:rand(380,520)});
+      }
+      for(const d of w.drops){ d.y += d.vy*dt; if (d.y>H) { d.y = rand(-80,0); d.x = rand(0,W); } }
+    }
+  }
+
+  function spawnGemRow(){
+    const cols = 5, gap = W*0.06, margin = W*0.12;
+    let taken = Math.floor(rand(0,cols));
+    for (let i=0;i<cols;i++){
+      if (i===taken) continue;
+      const x = margin + i*((W - margin*2 - gap*(cols-1))/cols + gap);
+      const y = -20;
+      state.gems.push({x,y,w:16,h:16,vy:state.speed,spin:rand(0,Math.PI*2)});
+    }
+  }
+  function spawnDrone(){
+    const y = -40;
+    const w = rand(28,36), h = 18;
+    const x = rand(20, W-20-w);
+    const vx = rand(60,120)*(Math.random()<.5?-1:1);
+    state.drones.push({x,y,w,h,vy:state.speed*1.05,vx,phase:rand(0,6.28)});
+  }
+  function spawnPowerup(){
+    const x = rand(30, W-30), y = -30;
+    const kind = Math.random() < 0.5 ? 'shield' : 'slow';
+    state.powerups.push({x,y,w:18,h:18,vy:state.speed*0.95,kind,spin:0});
+  }
+
+  let last = performance.now();
+  function loop(now){
+    const dt = Math.min(0.033, (now-last)/1000); last = now;
+    update(dt); render();
+    requestAnimationFrame(loop);
+  }
+
+  function update(dt){
+    updateWeather(dt);
+    if (!state.running) return;
+
+    state.time += dt;
+    state.scroll += state.speed*dt;
+    state.speed = clamp(state.speed + dt*1.2, 120, 240);
+
+    const steer = (state.pressL?-1:0) + (state.pressR?1:0);
+    const accel = 260;
+    state.player.vx += steer*accel*dt;
+    state.player.vx *= 0.90;
+    state.player.x += state.player.vx*dt;
+    state.player.y -= (40 + (state.player.vx*0.05));
+    state.player.x = clamp(state.player.x, 18, W-18);
+    state.player.y = clamp(state.player.y, H*0.25, H*0.85);
+    state.player.tilt = clamp(state.player.vx*0.04, -12, 12);
+
+    if (state.player.shieldTime>0){
+      state.player.shieldTime -= dt;
+      if (state.player.shieldTime<=0){ state.player.shield=false; }
+    }
+
+    state.spawnGem -= dt; if (state.spawnGem<=0){ spawnGemRow(); state.spawnGem = rand(0.9,1.6); }
+    state.spawnDrone -= dt; if (state.spawnDrone<=0){ spawnDrone(); state.spawnDrone = rand(1.0,1.8); }
+    state.spawnPU -= dt; if (state.spawnPU<=0){ spawnPowerup(); state.spawnPU = rand(7,11); }
+
+    for (const g of state.gems){ g.y += g.vy*dt; g.spin += dt*6; }
+    while(state.gems.length && state.gems[0].y>H+30) state.gems.shift();
+
+    for (const d of state.drones){
+      d.y += d.vy*dt;
+      d.x += Math.sin((state.time+d.phase)*1.5)*40*dt;
+      if (d.x<10) d.x=10; if (d.x>W-d.w-10) d.x=W-d.w-10;
+    }
+    while(state.drones.length && state.drones[0].y>H+40) state.drones.shift();
+
+    for (const p of state.powerups){ p.y += p.vy*dt; p.spin += dt*4; }
+    while(state.powerups.length && state.powerups[0].y>H+30) state.powerups.shift();
+
+    for (const p of state.puffs){ p.r += dt*20; p.a -= dt*0.6; }
+    while(state.puffs.length && state.puffs[0].a<=0) state.puffs.shift();
+
+    for (let i=state.gems.length-1;i>=0;i--){
+      const g = state.gems[i];
+      if (rects({x:state.player.x-10,y:state.player.y-12,w:20,h:24}, g)){
+        state.gems.splice(i,1);
+        state.score += 1; scoreEl.textContent = state.score;
+        if (state.score > state.best){ state.best = state.score; bestEl.textContent = 'BEST: ' + state.best; localStorage.setItem('ss_best', state.best); }
+        addPuff(g.x+8,g.y+8,'#6cf2ff');
+      }
+    }
+
+    for (let i=state.powerups.length-1;i>=0;i--){
+      const p = state.powerups[i];
+      if (rects({x:state.player.x-10,y:state.player.y-12,w:20,h:24}, p)){
+        state.powerups.splice(i,1);
+        if (p.kind==='shield'){ state.player.shield = true; state.player.shieldTime = 2.6; }
+        else { state.speed *= 0.7; for (const d of state.drones) d.vy *= 0.75; }
+        addPuff(p.x+9,p.y+9,'#ffe97a');
+      }
+    }
+
+    for (const d of state.drones){
+      if (rects({x:state.player.x-10,y:state.player.y-12,w:20,h:24}, d)){
+        if (state.player.shield){
+          state.player.shield = false; state.player.shieldTime = 0;
+          d.y = H+100; addPuff(d.x+d.w/2, d.y, '#fff');
+          if (navigator.vibrate) navigator.vibrate([20,40,20]);
+        } else gameOver();
+      }
+    }
+  }
+
+  function render(){
+    const skyTop = (state.weather.mode==='storm')?'#0a0f1a': (state.weather.mode==='cloudy')?'#0b1430':'#0b1a36';
+    const skyBot = (state.weather.mode==='storm')?'#111319': (state.weather.mode==='cloudy')?'#0a193a':'#0a214b';
+    const g = ctx.createLinearGradient(0,0,0,H);
+    g.addColorStop(0, skyTop); g.addColorStop(1, skyBot);
+    ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+
+    const off = (state.time*state.speed*0.25) % 200;
+    ctx.globalAlpha = 0.35; drawCityLayer(36, 0.72, off);
+    ctx.globalAlpha = 0.20; drawCityLayer(22, 0.50, off*1.4);
+    ctx.globalAlpha = 1;
+
+    if (state.weather.mode==='storm'){
+      ctx.strokeStyle = '#9ec0ff'; ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (const d of state.weather.drops){ ctx.moveTo(d.x, d.y); ctx.lineTo(d.x+2, d.y+8); }
+      ctx.stroke();
+      if (state.weather.flash>0){
+        ctx.fillStyle = `rgba(255,255,255,${state.weather.flash*0.7})`;
+        ctx.fillRect(0,0,W,H);
+      }
+    }
+
+    for (const g of state.gems){
+      const r = 8;
+      ctx.save(); ctx.translate(g.x+r, g.y+r); ctx.rotate(g.spin);
+      ctx.fillStyle = '#6cf2ff'; poly(6, r, true); ctx.restore();
+    }
+
+    for (const p of state.powerups){
+      ctx.save(); ctx.translate(p.x+p.w/2, p.y+p.h/2); ctx.rotate(p.spin);
+      ctx.fillStyle = (p.kind==='shield') ? '#ffe97a' : '#b5ff8a';
+      poly(5, 10, true); ctx.restore();
+    }
+
+    for (const d of state.drones) drawDrone(d);
+    drawPlayer();
+
+    for (const p of state.puffs){
+      ctx.fillStyle = `rgba(255,255,255,${p.a})`;
+      ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,Math.PI*2); ctx.fill();
+    }
+  }
+
+  function drawCityLayer(num, scale, off){
+    const w = W/num;
+    for (let i=0;i<=num;i++){
+      const x = i*w;
+      const h = (Math.sin(i*1.3+off*0.02)*0.5+0.5)*H*0.45*scale + H*0.25*scale;
+      ctx.fillStyle = 'rgba(255,255,255,0.05)';
+      ctx.fillRect(x, H-h, w*0.8, h);
+      ctx.globalAlpha = 0.07;
+      for (let y=H-h+10;y<H-10;y+=12) ctx.fillRect(x+6, y, 2, 6);
+      ctx.globalAlpha = 1;
+    }
+  }
+  function drawDrone(d){
+    ctx.fillStyle = '#f04d4d'; ctx.fillRect(d.x, d.y, d.w, d.h);
+    ctx.fillStyle = '#111'; ctx.fillRect(d.x+4, d.y+4, 6, 6); ctx.fillRect(d.x+d.w-10, d.y+4, 6, 6);
+    ctx.fillStyle = '#ccc';
+    ctx.fillRect(d.x-8, d.y-3, 8, 3); ctx.fillRect(d.x+d.w, d.y-3, 8, 3);
+    ctx.fillRect(d.x-8, d.y+d.h, 8, 3); ctx.fillRect(d.x+d.w, d.y+d.h, 8, 3);
+  }
+  function drawPlayer(){
+    const p = state.player;
+    if (Math.random()<0.6) addPuff(p.x, p.y+p.h/2+10, 'white');
+    ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.tilt * Math.PI/180);
+    ctx.fillStyle = '#00e1ff'; roundRect(-11,-13,22,26,6);
+    ctx.fillStyle = '#0b1f36'; roundRect(-8,-6,16,10,4);
+    ctx.fillStyle = '#222'; roundRect(-6,10,12,8,3);
+    const f = 8 + Math.sin(performance.now()/60)*3;
+    ctx.fillStyle = '#ffd66b'; ctx.beginPath();
+    ctx.moveTo(0,18); ctx.lineTo(-5,18+f); ctx.lineTo(5,18+f); ctx.closePath(); ctx.fill();
+    if (p.shield || p.shieldTime>0){
+      const a = 0.35 + 0.35*Math.sin(performance.now()/120);
+      ctx.strokeStyle = `rgba(0,225,255,${a})`; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(0,0,20,0,Math.PI*2); ctx.stroke();
+    }
+    ctx.restore();
+  }
+  function poly(n, r, fill){
+    ctx.beginPath();
+    for(let i=0;i<n;i++){
+      const a = i/n * Math.PI*2;
+      const x = Math.cos(a)*r, y = Math.sin(a)*r;
+      (i?ctx.lineTo(x,y):ctx.moveTo(x,y));
+    }
+    ctx.closePath(); fill?ctx.fill():ctx.stroke();
+  }
+  function roundRect(x,y,w,h,r){
+    ctx.beginPath();
+    ctx.moveTo(x+r,y);
+    ctx.arcTo(x+w,y,x+w,y+h,r);
+    ctx.arcTo(x+w,y+h,x,y+h,r);
+    ctx.arcTo(x,y+h,x,y,r);
+    ctx.arcTo(x,y,x+w,y,r);
+    ctx.closePath(); ctx.fill();
+  }
+
+  titleEl.textContent = 'Sky Snatcher';
+  subtitleEl.textContent = 'Tap to start • Collect gems • Avoid drones';
+  msgBox.style.display = 'block';
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
